@@ -8,7 +8,7 @@ from hermes_constants import get_hermes_home
 
 PROVIDER = 'openai-codex'
 USAGE = ('/codex_accounts list | n | select n | add [check|cancel] | reset n | delete n | rename n label\n'
-         'Deletion and provider reset require confirmation. List before using an index. Quota resets are provider-controlled.')
+         'Deletion requires confirmation. List before using an index. An eligible reset immediately spends one provider credit.')
 
 
 class AccountsCommand:
@@ -100,7 +100,7 @@ class AccountsCommand:
             if ((key, session_id) in self.logins):
                 markup.append([button('Перевірити вхід', 'add check'), button('Скасувати вхід', 'add cancel')])
             import re
-            match = re.search(r'/codex_accounts ((?:delete|reset) \d+ confirm [a-f0-9]+)', output)
+            match = re.search(r'/codex_accounts (delete \d+ confirm [a-f0-9]+)', output)
             if match:
                 markup.append([button('Підтвердити', match.group(1))])
             return InlineKeyboardMarkup(markup)
@@ -326,8 +326,9 @@ class AccountsCommand:
                     'action for rebinding an existing session is verified. Run /codex_accounts to refresh indices.')
 
     def mutate(self, args, key):
-        valid = (len(args) >= 3 and args[0] == 'rename') or (
-            args and args[0] in ('delete', 'reset') and (len(args) == 2 or (len(args) == 4 and args[2] == 'confirm')))
+        valid = ((len(args) >= 3 and args[0] == 'rename')
+                 or (len(args) == 2 and args[0] in ('delete', 'reset'))
+                 or (len(args) == 4 and args[0] == 'delete' and args[2] == 'confirm'))
         if not valid or not args[1].isascii() or not args[1].isdigit():
             return USAGE
         label = ' '.join(args[2:]) if args[0] == 'rename' else ''
@@ -350,7 +351,7 @@ class AccountsCommand:
             if {r['id'] for r in owned} != {r['id'] for r in rows}:
                 return 'Refused: borrowed credentials must be managed in their owning profile.'
             if args[0] == 'reset':
-                return self.reset(args, key, rows, index)
+                return self.reset(rows[index])
             if args[0] == 'delete':
                 return self.delete(args, key, rows, index, auth)
             rows[index] = {**rows[index], 'label': label}
@@ -361,20 +362,7 @@ class AccountsCommand:
             self.views.pop(key, None)
             return 'Renamed account. Run /codex_accounts list before the next change.'
 
-    def reset(self, args, key, rows, index):
-        row = rows[index]
-        pending_key = ('reset', key)
-        if len(args) == 2:
-            code = secrets.token_hex(4)
-            self.pending[pending_key] = (time.monotonic(), row['id'], self.fingerprint(rows), code)
-            return (f'Request provider reset for #{index + 1} {self.text(row.get("label", ""))}? '
-                    'Consumes one banked reset credit ONLY if the provider advertises availability and an exhausted window. '
-                    'Not an arbitrary quota reset or local cooldown clear.\n'
-                    f'Within 60 seconds: /codex_accounts reset {index + 1} confirm {code}')
-        pending = self.pending.pop(pending_key, None)
-        if (not pending or time.monotonic() - pending[0] > 60 or pending[1] != row['id']
-                or pending[2] != self.fingerprint(rows) or not secrets.compare_digest(pending[3], args[3])):
-            return 'Confirmation invalid or expired.'
+    def reset(self, row):
         from agent import account_usage as usage
         from agent.codex_headers import is_official_codex_base_url
         import httpx

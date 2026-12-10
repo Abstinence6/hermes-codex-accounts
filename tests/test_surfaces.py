@@ -41,33 +41,40 @@ class SurfaceTests(unittest.TestCase):
             self.assertEqual('mixed', manager._plugin_commands[name]['argument_mode'])
 
     def test_real_loader_desktop_and_tui_dispatch(self):
+        from contextlib import nullcontext
         import importlib
         import tui_gateway.methods_tools as server
-        _dispatch_plugin = server._dispatch_plugin
+        import tui_gateway.methods_tools_plugin_commands as commands
         manager = self.load_manager()
         lookup = lambda name: (manager._plugin_commands.get(name) or {}).get('handler')
         for surface in ('desktop', 'tui'):
             # methods_tools is normally rebound onto server globals. Supply host context only;
             # execute its real plugin dispatch/result resolver without booting a gateway server.
-            with self.subTest(surface=surface), patch.multiple(server, create=True,
+            with self.subTest(surface=surface), patch.multiple(commands, create=True,
                     _plugin_command_handler=lookup, _tools_mod=importlib.import_module,
                     _set_session_context=lambda *a, **kw: [], _clear_session_context=lambda tokens: None,
                     _session_source=lambda session: session['source'],
+                    _session_home_scope=lambda *a, **kw: nullcontext(),
+                    _session_profile_runtime_scope=lambda *a, **kw: nullcontext()), \
+                    patch.multiple(server, create=True,
+                    _dispatch_plugin_in_profile_scope=commands._dispatch_plugin_in_profile_scope,
+                    _str_arg=lambda params, name: params.get(name, ''),
                     _ok=lambda rid, result: {'id': rid, 'result': result}), \
+                    patch('hermes_cli.plugins.plugin_command_absent_nowait', side_effect=lambda name: lookup(name) is None), \
                     patch('agent.account_usage._fetch_codex_account_usage_read_only', return_value=None):
-                direct = server._run_plugin_command(lookup('codex_accounts'), '',
+                direct = commands._run_plugin_command(lookup('codex_accounts'), '',
                                              {'session_key': surface, 'source': surface}, surface)
                 self.assertIn('First — email unavailable', direct)
-                reply = _dispatch_plugin('req', {'session_id': surface},
+                reply = server._dispatch_plugin('req', {'session_id': surface},
                                          {'session_key': surface, 'source': surface}, 'codex_accounts', '')
                 self.assertIsNotNone(reply)
                 self.assertEqual('plugin', reply['result']['type'])
                 self.assertIn('First — email unavailable', reply['result']['output'])
                 self.assertIn('global preferred', reply['result']['output'])
-                selected = _dispatch_plugin('select', {'session_id': surface},
+                selected = server._dispatch_plugin('select', {'session_id': surface},
                                             {'session_key': surface, 'source': surface}, 'codex_accounts', '2')
                 self.assertIn('Global preferred', selected['result']['output'])
-                refreshed = _dispatch_plugin('list', {'session_id': surface},
+                refreshed = server._dispatch_plugin('list', {'session_id': surface},
                                              {'session_key': surface, 'source': surface}, 'codex_accounts', 'list')
                 self.assertIn('[Active]', refreshed['result']['output'])
                 self.assertEqual(1, refreshed['result']['output'].count('[Active]'))
@@ -82,6 +89,9 @@ class SurfaceTests(unittest.TestCase):
         handler.owner_ids = lambda: ['42']
 
         class Runner(GatewayInboundHooksMixin):
+            def _check_slash_access(self, source, command):
+                return None  # Test the plugin owner gate after gateway slash admission.
+
             async def _hm_run_plugin_handler(self, fn, event, source):
                 # Real inbound name normalization; authenticated source forwarded through actual
                 # plugin call boundary. Not a live Telegram adapter/bot or full gateway lifecycle.
@@ -100,3 +110,85 @@ class SurfaceTests(unittest.TestCase):
             self.assertTrue(handled)
             self.assertIn('owner', output)
         self.assertEqual(before, self.auth.read_bytes())
+
+    def test_loaded_telegram_reset_button_redeems_once_without_confirmation(self):
+        import json
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import httpx
+        from gateway.config import Platform
+        from gateway.session import SessionSource
+        from telegram import CallbackQuery, Chat, Message, Update, User
+        from telegram.ext import Application, ApplicationHandlerStop
+
+        manager = self.load_manager()
+        command = manager._plugin_commands['codex_accounts']['handler']
+        command.owner_ids = lambda: ['42']
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id='42', user_id='42')
+        app = Application.builder().token('123:fake-test-token').build()
+        [(factory, plugin_name)] = manager.get_telegram_handler_factories()
+        self.assertEqual('codex-accounts', plugin_name)
+        factory(app, None)
+        handler = app.handlers[-20][0]
+        before = self.auth.read_bytes()
+        calls = []
+
+        def transport(req):
+            calls.append((req.method, req.headers['authorization']))
+            payload = {'rate_limit': {'primary_window': {'used_percent': 100}},
+                       'rate_limit_reset_credits': {'available_count': 1}}
+            return httpx.Response(200, json={'code': 'reset'} if req.method == 'POST' else payload)
+
+        async def click(data, user_id=42, chat_id=42, chat_type='private'):
+            message = Message(1, datetime.now(timezone.utc), Chat(chat_id, chat_type))
+            query = CallbackQuery('query', User(user_id, 'Test', False), 'chat', message=message, data=data)
+            query.set_bot(app.bot)
+            update = Update(1, callback_query=query)
+            match = handler.check_update(update)
+            self.assertTrue(match)
+            with self.assertRaises(ApplicationHandlerStop):
+                await handler.handle_update(update, app, match, SimpleNamespace())
+
+        async def exercise():
+            client = httpx.Client(transport=httpx.MockTransport(transport))
+            with patch('httpx.Client', return_value=client), \
+                    patch('agent.account_usage._fetch_codex_account_usage_read_only', return_value=None), \
+                    patch('telegram.Bot.answer_callback_query', new_callable=AsyncMock) as answer, \
+                    patch('telegram.Bot.send_message', new_callable=AsyncMock) as send:
+                await command('list', platform='telegram', session_key='tg', session_id='conv', source=source)
+                buttons = send.call_args.kwargs['reply_markup'].inline_keyboard
+                self.assertEqual('Скинути ліміт', buttons[2][1].text)
+                data = buttons[2][1].callback_data
+                for kwargs in ({'user_id': 99}, {'chat_id': 99}, {'chat_type': 'group'}):
+                    await click(data, **kwargs)
+                    self.assertTrue(answer.call_args.kwargs['show_alert'])
+                self.assertEqual([], calls)
+                send.assert_awaited_once()
+
+                await click(data)
+                reply = send.call_args.kwargs
+                self.assertEqual('42', reply['chat_id'])
+                self.assertIn('usage status read back', reply['text'])
+                self.assertNotIn('/codex_accounts reset', reply['text'])
+                labels = [button.text for row in reply['reply_markup'].inline_keyboard for button in row]
+                self.assertNotIn('Підтвердити', labels)
+                self.assertEqual({}, command.pending)
+                self.assertEqual(before, self.auth.read_bytes())
+
+                await click(data)  # Replay of the same callback must not redeem again.
+                self.assertTrue(answer.call_args.kwargs['show_alert'])
+                self.assertEqual(2, send.await_count)
+
+                stale = reply['reply_markup'].inline_keyboard[0][1].callback_data
+                self.rows[0]['priority'], self.rows[1]['priority'] = 1, 0
+                self.auth.write_text(json.dumps(self.store))
+                reordered = self.auth.read_bytes()
+                await click(stale)
+                self.assertIn('Список змінився', answer.call_args.kwargs.get('text') or answer.call_args.args[0])
+                self.assertEqual(reordered, self.auth.read_bytes())
+                self.assertEqual([('GET', 'Bearer fake-token-two'), ('POST', 'Bearer fake-token-two'),
+                                  ('GET', 'Bearer fake-token-two')], calls)
+
+        asyncio.run(exercise())
